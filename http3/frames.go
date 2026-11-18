@@ -232,6 +232,7 @@ func parseSettingsFrame(r io.Reader, l uint64, headerLen int, streamID quic.Stre
 
 	datagram := int64(-1)
 	extendedConnect := int64(-1)
+	var order []uint64
 	for b.Len() > 0 {
 		id, err := quicvarint.Read(b)
 		if err != nil {
@@ -240,6 +241,10 @@ func parseSettingsFrame(r io.Reader, l uint64, headerLen int, streamID quic.Stre
 		val, err := quicvarint.Read(b)
 		if err != nil {
 			return nil, errors.New("SETTINGS frame: inconsistent length")
+		}
+
+		if qlogger != nil {
+			order = append(order, id)
 		}
 
 		switch id {
@@ -288,6 +293,7 @@ func parseSettingsFrame(r io.Reader, l uint64, headerLen int, streamID quic.Stre
 				Datagram:            datagram,
 				ExtendedConnect:     extendedConnect,
 				Other:               maps.Clone(frame.Other),
+				Order:               order,
 			}},
 		})
 	}

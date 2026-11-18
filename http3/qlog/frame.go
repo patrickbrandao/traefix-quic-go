@@ -113,6 +113,9 @@ type SettingsFrame struct {
 	Datagram            int64 // -1 if not set
 	ExtendedConnect     int64 // -1 if not set
 	Other               map[uint64]uint64
+	// Order holds the setting identifiers in the order they were received, GREASE identifiers included.
+	// It is empty for a frame that was not parsed from the wire.
+	Order []uint64
 }
 
 func (f *SettingsFrame) encode(h *encoderHelper) {
@@ -120,6 +123,14 @@ func (f *SettingsFrame) encode(h *encoderHelper) {
 	h.WriteToken(jsontext.String("settings"))
 	h.WriteToken(jsontext.String("settings"))
 	h.WriteToken(jsontext.BeginArray)
+	if len(f.Order) > 0 {
+		// The qlog settings are a list: keep the order of the wire.
+		for _, id := range f.Order {
+			f.encodeSetting(h, id)
+		}
+		h.WriteToken(jsontext.EndArray)
+		return
+	}
 	if f.MaxFieldSectionSize >= 0 {
 		h.WriteToken(jsontext.BeginObject)
 		h.WriteToken(jsontext.String("name"))
@@ -157,6 +168,39 @@ func (f *SettingsFrame) encode(h *encoderHelper) {
 		}
 	}
 	h.WriteToken(jsontext.EndArray)
+}
+
+func (f *SettingsFrame) encodeSetting(h *encoderHelper, id uint64) {
+	var name string
+	var value uint64
+	switch id {
+	case 0x6:
+		name, value = "settings_max_field_section_size", uint64(f.MaxFieldSectionSize)
+	case 0x33:
+		name, value = "settings_h3_datagram", uint64(f.Datagram)
+	case 0x8:
+		name, value = "settings_enable_connect_protocol", uint64(f.ExtendedConnect)
+	default:
+		v, ok := f.Other[id]
+		if !ok {
+			return
+		}
+		h.WriteToken(jsontext.BeginObject)
+		h.WriteToken(jsontext.String("name"))
+		h.WriteToken(jsontext.String("unknown"))
+		h.WriteToken(jsontext.String("name_bytes"))
+		h.WriteToken(jsontext.Uint(id))
+		h.WriteToken(jsontext.String("value"))
+		h.WriteToken(jsontext.Uint(v))
+		h.WriteToken(jsontext.EndObject)
+		return
+	}
+	h.WriteToken(jsontext.BeginObject)
+	h.WriteToken(jsontext.String("name"))
+	h.WriteToken(jsontext.String(name))
+	h.WriteToken(jsontext.String("value"))
+	h.WriteToken(jsontext.Uint(value))
+	h.WriteToken(jsontext.EndObject)
 }
 
 // A PushPromiseFrame is a PUSH_PROMISE frame
