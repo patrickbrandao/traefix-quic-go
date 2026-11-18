@@ -118,6 +118,26 @@ func TestSettingsFrame(t *testing.T) {
 			}`,
 		},
 		{
+			// Traefix: with the order of the wire, the list follows it, unknown settings included.
+			name: "wire order",
+			frame: SettingsFrame{
+				MaxFieldSectionSize: 16384,
+				Datagram:            -1,
+				ExtendedConnect:     1,
+				Other:               map[uint64]uint64{0x1: 65536, 0xdead: 0xbeef},
+				Order:               []uint64{0xdead, 0x8, 0x1, 0x6},
+			},
+			expected: `{
+				"frame_type": "settings",
+				"settings": [
+					{"name": "unknown", "name_bytes": 57005, "value": 48879},
+					{"name": "settings_enable_connect_protocol", "value": 1},
+					{"name": "unknown", "name_bytes": 1, "value": 65536},
+					{"name": "settings_max_field_section_size", "value": 16384}
+				]
+			}`,
+		},
+		{
 			name: "unknowns",
 			// Only test a single unknown setting.
 			// Testing multiple unknown settings doesn't add a lot of value,

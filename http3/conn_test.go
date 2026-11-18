@@ -68,6 +68,7 @@ func TestConnReceiveSettings(t *testing.T) {
 						Datagram:            1,
 						ExtendedConnect:     1,
 						Other:               map[uint64]uint64{1337: 42},
+						Order:               []uint64{settingMaxFieldSectionSize, settingDatagram, settingExtendedConnect, 1337},
 					},
 				},
 			},

@@ -228,6 +228,7 @@ func TestParserSettingsFrame(t *testing.T) {
 		Datagram:            -1,
 		ExtendedConnect:     -1,
 		Other:               map[uint64]uint64{13: 37, 0xdead: 0xbeef},
+		Order:               []uint64{13, 0xdead},
 	}, logged[0].(qlog.FrameParsed).Frame.Frame)
 
 	// write and parse
@@ -238,6 +239,33 @@ func TestParserSettingsFrame(t *testing.T) {
 	sf2 := f2.(*settingsFrame)
 	require.Len(t, sf2.Other, len(sf.Other))
 	require.Equal(t, sf.Other, sf2.Other)
+}
+
+// TestParserSettingsFrameOrder checks that the qlog event keeps the order of the wire, GREASE included,
+// which the map of the other settings loses (Traefix).
+func TestParserSettingsFrameOrder(t *testing.T) {
+	var eventRecorder events.Recorder
+	settings := appendSetting(nil, 0x1f*7+0x21, 99) // GREASE
+	settings = appendSetting(settings, settingExtendedConnect, 1)
+	settings = appendSetting(settings, 0x1, 65536)
+	settings = appendSetting(settings, settingMaxFieldSectionSize, 16384)
+	settings = appendSetting(settings, 0x7, 100)
+	data := quicvarint.Append(nil, 4) // type byte
+	data = quicvarint.Append(data, uint64(len(settings)))
+	data = append(data, settings...)
+
+	fp := frameParser{r: bytes.NewReader(data)}
+	_, err := fp.ParseNext(&eventRecorder)
+	require.NoError(t, err)
+	logged := eventRecorder.Events(qlog.FrameParsed{})
+	require.Len(t, logged, 1)
+	sf := logged[0].(qlog.FrameParsed).Frame.Frame.(qlog.SettingsFrame)
+	require.Equal(t, []uint64{0x1f*7 + 0x21, settingExtendedConnect, 0x1, settingMaxFieldSectionSize, 0x7}, sf.Order)
+
+	// Without a qlog recorder, nothing is recorded.
+	fp = frameParser{r: bytes.NewReader(data)}
+	_, err = fp.ParseNext(nil)
+	require.NoError(t, err)
 }
 
 func TestParserSettingsFrameDuplicateSettings(t *testing.T) {
@@ -344,6 +372,7 @@ func testParserSettingsFrameDatagram(t *testing.T, val uint64) {
 		MaxFieldSectionSize: -1,
 		Datagram:            int64(val),
 		ExtendedConnect:     -1,
+		Order:               []uint64{settingDatagram},
 	}, logged[0].(qlog.FrameParsed).Frame.Frame)
 
 	fp = frameParser{r: bytes.NewReader(sf.Append(nil))}
@@ -391,6 +420,7 @@ func testParserSettingsFrameExtendedConnect(t *testing.T, val uint64) {
 		MaxFieldSectionSize: -1,
 		Datagram:            -1,
 		ExtendedConnect:     int64(val),
+		Order:               []uint64{settingExtendedConnect},
 	}, logged[0].(qlog.FrameParsed).Frame.Frame)
 
 	fp = frameParser{r: bytes.NewReader(sf.Append(nil))}

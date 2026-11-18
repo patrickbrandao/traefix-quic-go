@@ -198,6 +198,7 @@ func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID,
 
 	datagram := int64(-1)
 	extendedConnect := int64(-1)
+	var order []uint64
 	for b.Len() > 0 {
 		id, err := quicvarint.Read(b)
 		if err != nil { // should not happen. We allocated the whole frame already.
@@ -206,6 +207,10 @@ func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID,
 		val, err := quicvarint.Read(b)
 		if err != nil { // should not happen. We allocated the whole frame already.
 			return nil, err
+		}
+
+		if qlogger != nil {
+			order = append(order, id)
 		}
 
 		switch id {
@@ -254,6 +259,7 @@ func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID,
 				Datagram:            datagram,
 				ExtendedConnect:     extendedConnect,
 				Other:               maps.Clone(frame.Other),
+				Order:               order,
 			}},
 		})
 	}
