@@ -1850,6 +1850,27 @@ func testSendStreamResetStreamAtStopSendingAfterCancelation(t *testing.T, loseRe
 	cf3.Handler.OnAcked(cf3.Frame)
 }
 
+func TestSendStreamResetStreamAtStopSendingFinalSize(t *testing.T) {
+	mockSender := NewMockStreamSender(gomock.NewController(t))
+	str := newSendStream(context.Background(), 1337, mockSender, newTestStreamFlowControllerWithSendWindow(1337, 100), true)
+	mockSender.EXPECT().onHasStreamData(protocol.StreamID(1337), str).Times(2)
+	mockSender.EXPECT().onHasStreamControlFrame(protocol.StreamID(1337), str).Times(2)
+	_, err := str.Write([]byte("foo"))
+	require.NoError(t, err)
+	str.SetReliableBoundary()
+	require.NoError(t, str.TryWriteAll([]byte("bar")))
+	str.CancelWrite(42)
+	cf, ok, _ := str.getControlFrame(monotime.Now())
+	require.True(t, ok)
+	require.Equal(t, &wire.ResetStreamFrame{StreamID: 1337, FinalSize: 6, ErrorCode: 42, ReliableSize: 3}, cf.Frame)
+
+	// "bar" was dropped, but it consumed flow control credit
+	str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 1337, ErrorCode: 1234})
+	cf, ok, _ = str.getControlFrame(monotime.Now())
+	require.True(t, ok)
+	require.Equal(t, &wire.ResetStreamFrame{StreamID: 1337, FinalSize: 6, ErrorCode: 42}, cf.Frame)
+}
+
 func TestSendStreamResetStreamAtRandomized(t *testing.T) {
 	const streamID protocol.StreamID = 123456
 	const dataLen = 8 << 10

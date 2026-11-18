@@ -51,6 +51,8 @@ type SendStream struct {
 	shutdownErr            error
 	resetErr               *StreamError
 	queuedResetStreamFrame *wire.ResetStreamFrame
+	// the final size sent in a RESET_STREAM or RESET_STREAM_AT frame
+	resetFinalSize protocol.ByteCount
 
 	dataForWriting []byte // during a Write() call, this slice is the part of p that still needs to be sent out
 
@@ -764,7 +766,9 @@ func (s *SendStream) handleStopSendingFrame(f *wire.StopSendingFrame) {
 	// if the peer stopped reading from the stream, there's no need to transmit any data reliably
 	s.reliableSize = 0
 	s.numOutstandingFrames = 0
-	finalSize := s.writeOffset
+	// The Final Size can't change once it was sent in a RESET_STREAM_AT frame.
+	// It includes reserved data that CancelWrite dropped.
+	finalSize := max(s.writeOffset, s.resetFinalSize)
 	if s.nextFrameReserved && s.nextFrame != nil {
 		finalSize = max(finalSize, s.nextFrame.Offset+s.nextFrame.DataLen())
 	}
@@ -804,6 +808,7 @@ func (s *SendStream) getControlFrame(monotime.Time) (_ ackhandler.Frame, ok, has
 		Frame:   s.queuedResetStreamFrame,
 		Handler: (*sendStreamResetStreamHandler)(s),
 	}
+	s.resetFinalSize = s.queuedResetStreamFrame.FinalSize
 	s.queuedResetStreamFrame = nil
 	return f, true, false
 }
