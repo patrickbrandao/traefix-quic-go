@@ -1850,6 +1850,35 @@ func testSendStreamResetStreamAtStopSendingAfterCancelation(t *testing.T, loseRe
 	cf3.Handler.OnAcked(cf3.Frame)
 }
 
+func TestSendStreamResetStreamAtAfterClose(t *testing.T) {
+	for _, sentBeforeCancel := range []bool{true, false} {
+		mockSender := NewMockStreamSender(gomock.NewController(t))
+		mockSender.EXPECT().onHasStreamData(gomock.Any(), gomock.Any()).AnyTimes()
+		mockSender.EXPECT().onHasStreamRetransmission(gomock.Any(), gomock.Any()).AnyTimes()
+		mockSender.EXPECT().onHasStreamControlFrame(gomock.Any(), gomock.Any())
+		str := newSendStream(context.Background(), 1337, mockSender, newTestStreamFlowControllerWithSendWindow(1337, 100), true)
+		_, err := str.Write([]byte("foo"))
+		require.NoError(t, err)
+		str.SetReliableBoundary()
+		require.NoError(t, str.TryWriteAll([]byte("bar")))
+		require.NoError(t, str.Close())
+
+		// only "foo" is sent reliably, but the Final Size is 6
+		var f ackhandler.StreamFrame
+		if sentBeforeCancel {
+			f, _, _ = str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+			str.CancelWrite(42)
+			f.Handler.OnLost(f.Frame)
+			f, _ = str.popRetransmissionFrame(protocol.MaxByteCount, protocol.Version1)
+		} else {
+			str.CancelWrite(42)
+			f, _, _ = str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		}
+		require.Equal(t, []byte("foo"), f.Frame.Data)
+		require.False(t, f.Frame.Fin)
+	}
+}
+
 func TestSendStreamResetStreamAtRandomized(t *testing.T) {
 	const streamID protocol.StreamID = 123456
 	const dataLen = 8 << 10
