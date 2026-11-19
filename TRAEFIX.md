@@ -11,3 +11,11 @@ the fork of Traefik with connection and request fingerprinting.
 - Moving to a new upstream release: rebase the Traefix commits on the new upstream tag, run the tests,
   tag `<new version>-traefix.1`, and update the `replace` and the `require` of Traefix together.
 - The Traefix changes that make sense upstream are proposed there, so that the fork shrinks.
+
+## Changes
+
+- `http3/qlog.SettingsFrame.Order`: the IDs of the HTTP/3 SETTINGS in wire order, GREASE included.
+- `ConnectionState.FirstPacket` (`IPHeaderInfo`): the TTL (or IPv6 hop limit) and the TOS (or traffic class) of the
+  first packet received from the peer, read with `IP_RECVTTL`, `IPV6_RECVHOPLIMIT`, `IP_RECVTOS` and
+  `IPV6_RECVTCLASS` on Linux, macOS and FreeBSD. macOS does not report the TTL of IPv4 packets received on an
+  IPv6 socket.

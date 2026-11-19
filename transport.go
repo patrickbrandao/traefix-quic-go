@@ -561,6 +561,7 @@ func (t *Transport) listen(conn udp.Conn) {
 			data:       p.Data,
 			ecn:        p.ECN,
 			info:       p.Info,
+			ipHeader:   p.IPHeader,
 		})
 	}
 }

@@ -56,6 +56,8 @@ type receivedPacket struct {
 	ecn protocol.ECN
 
 	info udp.PacketInfo // only valid if the contained IP address is valid
+
+	ipHeader IPHeaderInfo // (Traefix)
 }
 
 type receivedPacketWithChecksum struct {
@@ -73,6 +75,7 @@ func (p *receivedPacket) Clone() *receivedPacket {
 		buffer:     p.buffer,
 		ecn:        p.ecn,
 		info:       p.info,
+		ipHeader:   p.ipHeader,
 	}
 }
 

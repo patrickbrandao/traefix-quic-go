@@ -34,6 +34,21 @@ type Packet struct {
 	Data       []byte
 	ECN        protocol.ECN
 	Info       PacketInfo
+	IPHeader   IPHeaderInfo // (Traefix)
+}
+
+// IPHeaderInfo holds the fields of the IP header of a received packet that the kernel reports
+// (Traefix). They are only reported on Linux, macOS and FreeBSD.
+type IPHeaderInfo struct {
+	// HasTTL says if TTL is known.
+	HasTTL bool
+	// TTL is the IPv4 TTL or the IPv6 hop limit, as received: the initial value of the sender
+	// minus the number of routers on the path.
+	TTL uint8
+	// HasTOS says if TOS is known.
+	HasTOS bool
+	// TOS is the IPv4 type of service or the IPv6 traffic class: DSCP in the high 6 bits, ECN in the low 2.
+	TOS uint8
 }
 
 // Conn reads and writes UDP datagrams, including their ancillary data.

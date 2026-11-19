@@ -18,6 +18,7 @@ import (
 const (
 	msgTypeIPTOS = unix.IP_RECVTOS
 	ipv4PKTINFO  = unix.IP_RECVPKTINFO
+	msgTypeIPTTL = unix.IP_RECVTTL
 )
 
 const ecnIPv4DataLen = 4

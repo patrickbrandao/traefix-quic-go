@@ -3,6 +3,7 @@
 package udp
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net"
 	"net/netip"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"golang.org/x/net/ipv4"
+	"golang.org/x/sys/unix"
 
 	"github.com/quic-go/quic-go/internal/protocol"
 
@@ -139,4 +141,71 @@ func TestReadsMultipleMessagesInOneBatch(t *testing.T) {
 func TestWrapWithoutNetConn(t *testing.T) {
 	_, err := Wrap(struct{ OOBCapablePacketConn }{newUDPConnLocalhost(t)})
 	require.EqualError(t, err, "quic: OOBCapablePacketConn must implement net.Conn or ReadBatch")
+}
+
+// sendUDPPacketWithTTL opens a new UDP socket and sends one packet with the given TTL and TOS (Traefix).
+func sendUDPPacketWithTTL(t *testing.T, network string, addr *net.UDPAddr, ttl, tos int) {
+	conn, err := net.DialUDP(network, nil, addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+
+	rawConn, err := conn.SyscallConn()
+	require.NoError(t, err)
+	require.NoError(t, rawConn.Control(func(fd uintptr) {
+		if network == "udp4" {
+			require.NoError(t, unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_TTL, ttl))
+			require.NoError(t, unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_TOS, tos))
+		} else {
+			require.NoError(t, unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS, ttl))
+			require.NoError(t, unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_TCLASS, tos))
+		}
+	}))
+	_, err = conn.Write([]byte("foobar"))
+	require.NoError(t, err)
+}
+
+func TestReadIPHeaderInfo(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		listen   string
+		listenIP net.IP
+		send     string
+		sendIP   net.IP
+	}{
+		{name: "IPv4", listen: "udp4", listenIP: net.IPv4(127, 0, 0, 1), send: "udp4", sendIP: net.IPv4(127, 0, 0, 1)},
+		{name: "IPv6", listen: "udp6", listenIP: net.IPv6loopback, send: "udp6", sendIP: net.IPv6loopback},
+		{name: "dual-stack IPv4", listen: "udp", listenIP: net.IPv4zero, send: "udp4", sendIP: net.IPv4(127, 0, 0, 1)},
+		{name: "dual-stack IPv6", listen: "udp", listenIP: net.IPv4zero, send: "udp6", sendIP: net.IPv6loopback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "dual-stack IPv4" && runtime.GOOS == "darwin" {
+				// macOS does not report the TTL of IPv4 packets received on an IPv6 socket.
+				t.Skip("not reported on macOS")
+			}
+			server := listenUDP(t, tc.listen, tc.listenIP)
+			port := server.LocalAddr().(*net.UDPAddr).Port
+			// DSCP 10 (AF11) and ECT(0).
+			sendUDPPacketWithTTL(t, tc.send, &net.UDPAddr{IP: tc.sendIP, Port: port}, 42, 10<<2|2)
+
+			p, err := server.ReadPacket()
+			require.NoError(t, err)
+			require.Equal(t, IPHeaderInfo{HasTTL: true, TTL: 42, HasTOS: true, TOS: 10<<2 | 2}, p.IPHeader)
+			require.Equal(t, protocol.ECT0, p.ECN)
+		})
+	}
+}
+
+func TestParseTTLMsg(t *testing.T) {
+	ttl, ok := parseTTLMsg([]byte{64})
+	require.True(t, ok)
+	require.Equal(t, uint8(64), ttl)
+
+	b := make([]byte, 4)
+	binary.NativeEndian.PutUint32(b, 128)
+	ttl, ok = parseTTLMsg(b)
+	require.True(t, ok)
+	require.Equal(t, uint8(128), ttl)
+
+	_, ok = parseTTLMsg([]byte{1, 2})
+	require.False(t, ok)
 }

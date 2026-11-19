@@ -10,6 +10,7 @@ import (
 
 	"github.com/quic-go/quic-go/internal/handshake"
 	"github.com/quic-go/quic-go/internal/protocol"
+	"github.com/quic-go/quic-go/internal/udp"
 	"github.com/quic-go/quic-go/qlogwriter"
 )
 
@@ -233,4 +234,11 @@ type ConnectionState struct {
 	Version Version
 	// GSO says if generic segmentation offload is used.
 	GSO bool
+	// FirstPacket describes the IP header of the first packet received from the peer:
+	// the first Initial for a server connection (Traefix).
+	FirstPacket IPHeaderInfo
 }
+
+// IPHeaderInfo holds the fields of the IP header of a received packet that the kernel reports
+// (Traefix). They are only reported on Linux, macOS and FreeBSD.
+type IPHeaderInfo = udp.IPHeaderInfo
