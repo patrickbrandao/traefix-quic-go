@@ -73,6 +73,10 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 		errECNIPv4 = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVTOS, 1)
 		errECNIPv6 = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVTCLASS, 1)
 
+		// Reading the TTL is best effort: it only feeds ConnectionState.FirstPacket (Traefix).
+		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVTTL, 1)
+		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVHOPLIMIT, 1)
+
 		if needsPacketInfo {
 			errPIIPv4 = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, ipv4PKTINFO, 1)
 			errPIIPv6 = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVPKTINFO, 1)
@@ -182,6 +186,9 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 					return receivedPacket{}, errors.New("invalid IPTOS size")
 				}
 				p.ecn = protocol.ParseECNHeaderBits(body[0] & ecnMask)
+				p.ipHeader.TOS, p.ipHeader.HasTOS = body[0], true
+			case msgTypeIPTTL:
+				p.ipHeader.TTL, p.ipHeader.HasTTL = parseTTLMsg(body)
 			case ipv4PKTINFO:
 				ip, ifIndex, ok := parseIPv4PktInfo(body)
 				if ok {
@@ -201,8 +208,11 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 				if len(body) != 4 {
 					return receivedPacket{}, errors.New("invalid IPV6_TCLASS size")
 				}
-				bits := uint8(binary.NativeEndian.Uint32(body)) & ecnMask
-				p.ecn = protocol.ParseECNHeaderBits(bits)
+				tclass := uint8(binary.NativeEndian.Uint32(body))
+				p.ecn = protocol.ParseECNHeaderBits(tclass & ecnMask)
+				p.ipHeader.TOS, p.ipHeader.HasTOS = tclass, true
+			case unix.IPV6_HOPLIMIT:
+				p.ipHeader.TTL, p.ipHeader.HasTTL = parseTTLMsg(body)
 			case unix.IPV6_PKTINFO:
 				// struct in6_pktinfo {
 				// 	struct in6_addr ipi6_addr;    /* src/dst IPv6 address */
@@ -222,6 +232,22 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 		data = remainder
 	}
 	return p, nil
+}
+
+// parseTTLMsg parses the body of an IP_TTL or IPV6_HOPLIMIT control message: an int on Linux and for
+// IPV6_HOPLIMIT, a single byte for IP_RECVTTL on macOS and FreeBSD (Traefix).
+func parseTTLMsg(body []byte) (uint8, bool) {
+	switch len(body) {
+	case 1:
+		return body[0], true
+	case 4:
+		v := binary.NativeEndian.Uint32(body)
+		if v > 255 {
+			return 0, false
+		}
+		return uint8(v), true
+	}
+	return 0, false
 }
 
 // WritePacket writes a new packet.
