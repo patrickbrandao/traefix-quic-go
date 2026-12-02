@@ -240,5 +240,8 @@ type ConnectionState struct {
 }
 
 // IPHeaderInfo holds the fields of the IP header of a received packet that the kernel reports
-// (Traefix). They are only reported on Linux, macOS and FreeBSD.
+// (Traefix). They are only reported on Linux, macOS and FreeBSD, and each one only when its Has field is set.
 type IPHeaderInfo = udp.IPHeaderInfo
+
+// IPv6ExtensionHeader is an extension header of a received IPv6 packet (Traefix).
+type IPv6ExtensionHeader = udp.IPv6ExtensionHeader

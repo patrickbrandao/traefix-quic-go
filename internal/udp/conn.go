@@ -38,7 +38,7 @@ type Packet struct {
 }
 
 // IPHeaderInfo holds the fields of the IP header of a received packet that the kernel reports
-// (Traefix). They are only reported on Linux, macOS and FreeBSD.
+// (Traefix). They are only reported on Linux, macOS and FreeBSD, and each one only when its Has field is set.
 type IPHeaderInfo struct {
 	// HasTTL says if TTL is known.
 	HasTTL bool
@@ -49,6 +49,30 @@ type IPHeaderInfo struct {
 	HasTOS bool
 	// TOS is the IPv4 type of service or the IPv6 traffic class: DSCP in the high 6 bits, ECN in the low 2.
 	TOS uint8
+	// HasFlowLabel says if FlowLabel is known: IPv6 packets on Linux.
+	HasFlowLabel bool
+	// FlowLabel is the 20-bit IPv6 flow label.
+	FlowLabel uint32
+	// HasExtensionHeaders says if ExtensionHeaders is known: IPv6 packets.
+	// When it is set and ExtensionHeaders is empty, the packet had none of the reported headers.
+	HasExtensionHeaders bool
+	// ExtensionHeaders are the hop-by-hop options, destination options and routing headers of the IPv6 packet,
+	// in the order they were received. The other extension headers (fragment, AH, ESP) are not reported.
+	ExtensionHeaders []IPv6ExtensionHeader
+	// HasOptions says if Options is known: IPv4 packets on Linux.
+	// When it is set and Options is empty, the packet had no IP option.
+	HasOptions bool
+	// Options are the options of the IPv4 header, padding included, as the kernel reports them: after this
+	// host handled them, so a record route or a timestamp option already holds its entry.
+	Options []byte
+}
+
+// IPv6ExtensionHeader is an extension header of a received IPv6 packet (Traefix).
+type IPv6ExtensionHeader struct {
+	// Type is the protocol number of the header: 0 (hop-by-hop options), 43 (routing) or 60 (destination options).
+	Type uint8
+	// Data is the whole header, starting with its next header and length bytes.
+	Data []byte
 }
 
 // Conn reads and writes UDP datagrams, including their ancillary data.

@@ -4,6 +4,7 @@ package self_test
 
 import (
 	"context"
+	"runtime"
 	"testing"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestConnectionStateFirstPacket checks that a server connection reports the TTL and TOS of the first
+// TestConnectionStateFirstPacket checks that a server connection reports the IP header of the first
 // Initial (Traefix).
 func TestConnectionStateFirstPacket(t *testing.T) {
 	ln, err := quic.Listen(newUDPConnLocalhost(t), getTLSConfig(), getQuicConfig(nil))
@@ -39,4 +40,9 @@ func TestConnectionStateFirstPacket(t *testing.T) {
 	require.True(t, first.HasTTL)
 	require.Equal(t, uint8(42), first.TTL)
 	require.True(t, first.HasTOS)
+	// Only Linux reports the IPv4 options, and the client sent none.
+	require.Equal(t, runtime.GOOS == "linux", first.HasOptions)
+	require.Empty(t, first.Options)
+	require.False(t, first.HasFlowLabel)
+	require.False(t, first.HasExtensionHeaders)
 }
