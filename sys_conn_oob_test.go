@@ -4,9 +4,11 @@ package quic
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
 
@@ -388,7 +390,17 @@ func TestReadIPHeaderInfo(t *testing.T) {
 
 			select {
 			case p := <-packetChan:
-				require.Equal(t, IPHeaderInfo{HasTTL: true, TTL: 42, HasTOS: true, TOS: 10<<2 | 2}, p.ipHeader)
+				require.True(t, p.ipHeader.HasTTL)
+				require.Equal(t, uint8(42), p.ipHeader.TTL)
+				require.True(t, p.ipHeader.HasTOS)
+				require.Equal(t, uint8(10<<2|2), p.ipHeader.TOS)
+				// A packet without options nor extension headers: known and empty where the kernel reports them.
+				isIPv4 := tc.send == "udp4"
+				require.Equal(t, isIPv4 && runtime.GOOS == "linux", p.ipHeader.HasOptions)
+				require.Empty(t, p.ipHeader.Options)
+				require.Equal(t, !isIPv4 && runtime.GOOS == "linux", p.ipHeader.HasFlowLabel)
+				require.Equal(t, !isIPv4, p.ipHeader.HasExtensionHeaders)
+				require.Empty(t, p.ipHeader.ExtensionHeaders)
 				require.Equal(t, protocol.ECT0, p.ecn)
 			case <-time.After(time.Second):
 				t.Fatal("timeout waiting for packet")
@@ -410,4 +422,166 @@ func TestParseTTLMsg(t *testing.T) {
 
 	_, ok = parseTTLMsg([]byte{1, 2})
 	require.False(t, ok)
+}
+
+// sendUDPPacketWithSockopts opens a new UDP socket, lets setup set its options and sends one packet (Traefix).
+func sendUDPPacketWithSockopts(t *testing.T, network string, addr *net.UDPAddr, setup func(fd int) error) {
+	conn, err := net.DialUDP(network, nil, addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+
+	rawConn, err := conn.SyscallConn()
+	require.NoError(t, err)
+	var serr error
+	require.NoError(t, rawConn.Control(func(fd uintptr) { serr = setup(int(fd)) }))
+	if errors.Is(serr, unix.EPERM) || errors.Is(serr, unix.EACCES) {
+		t.Skipf("setting the socket option needs more privileges: %v", serr)
+	}
+	require.NoError(t, serr)
+	_, err = conn.Write([]byte("foobar"))
+	require.NoError(t, err)
+}
+
+func TestReadIPv4Options(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the IPv4 options are only reported on Linux")
+	}
+	// A record route option with room for one address, and the end of the option list.
+	options := []byte{7, 7, 4, 0, 0, 0, 0, 0}
+
+	for _, listen := range []string{"udp4", "udp"} {
+		t.Run(listen, func(t *testing.T) {
+			listenIP := net.IPv4(127, 0, 0, 1)
+			if listen == "udp" {
+				listenIP = net.IPv4zero
+			}
+			addr, packetChan := runSysConnServer(t, listen, &net.UDPAddr{IP: listenIP, Port: 0})
+			sendUDPPacketWithSockopts(t, "udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: addr.Port}, func(fd int) error {
+				return unix.SetsockoptString(fd, unix.IPPROTO_IP, unix.IP_OPTIONS, string(options))
+			})
+
+			select {
+			case p := <-packetChan:
+				require.True(t, p.ipHeader.HasOptions)
+				require.Len(t, p.ipHeader.Options, len(options))
+				// The kernel reports the options after handling them: this host recorded its address,
+				// and moved the pointer of the option past it.
+				require.Equal(t, []byte{7, 7, 8, 127, 0, 0, 1, 0}, p.ipHeader.Options)
+				require.False(t, p.ipHeader.HasFlowLabel)
+				require.False(t, p.ipHeader.HasExtensionHeaders)
+				require.True(t, p.ipHeader.HasTTL)
+			case <-time.After(time.Second):
+				t.Fatal("timeout waiting for packet")
+			}
+		})
+	}
+}
+
+func TestReadIPv6ExtensionHeaders(t *testing.T) {
+	// The next header (set by the kernel), a length of 8 bytes, and a PadN option of 6 bytes.
+	extHdr := []byte{0, 0, 1, 4, 0, 0, 0, 0}
+
+	for _, listen := range []string{"udp6", "udp"} {
+		t.Run(listen, func(t *testing.T) {
+			listenIP := net.IPv6loopback
+			if listen == "udp" {
+				listenIP = net.IPv6unspecified
+			}
+			addr, packetChan := runSysConnServer(t, listen, &net.UDPAddr{IP: listenIP, Port: 0})
+			sendUDPPacketWithSockopts(t, "udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: addr.Port}, func(fd int) error {
+				if err := unix.SetsockoptString(fd, unix.IPPROTO_IPV6, unix.IPV6_HOPOPTS, string(extHdr)); err != nil {
+					return err
+				}
+				return unix.SetsockoptString(fd, unix.IPPROTO_IPV6, unix.IPV6_DSTOPTS, string(extHdr))
+			})
+
+			select {
+			case p := <-packetChan:
+				require.True(t, p.ipHeader.HasExtensionHeaders)
+				require.Len(t, p.ipHeader.ExtensionHeaders, 2)
+				hopOpts, dstOpts := p.ipHeader.ExtensionHeaders[0], p.ipHeader.ExtensionHeaders[1]
+				require.Equal(t, uint8(unix.IPPROTO_HOPOPTS), hopOpts.Type)
+				require.Equal(t, uint8(unix.IPPROTO_DSTOPTS), hopOpts.Data[0])
+				require.Equal(t, extHdr[1:], hopOpts.Data[1:])
+				require.Equal(t, uint8(unix.IPPROTO_DSTOPTS), dstOpts.Type)
+				require.Equal(t, uint8(unix.IPPROTO_UDP), dstOpts.Data[0])
+				require.Equal(t, extHdr[1:], dstOpts.Data[1:])
+				require.False(t, p.ipHeader.HasOptions)
+				require.True(t, p.ipHeader.HasTTL)
+			case <-time.After(time.Second):
+				t.Fatal("timeout waiting for packet")
+			}
+		})
+	}
+}
+
+func TestReadIPv6FlowLabel(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the IPv6 flow label is only reported on Linux")
+	}
+	const ipv6AutoFlowLabel = 70 // IPV6_AUTOFLOWLABEL, from linux/in6.h.
+
+	for _, auto := range []int{0, 1} {
+		t.Run("auto flow label "+strconv.Itoa(auto), func(t *testing.T) {
+			addr, packetChan := runSysConnServer(t, "udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: 0})
+			sendUDPPacketWithSockopts(t, "udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: addr.Port}, func(fd int) error {
+				return unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, ipv6AutoFlowLabel, auto)
+			})
+
+			select {
+			case p := <-packetChan:
+				require.True(t, p.ipHeader.HasFlowLabel)
+				if auto == 0 {
+					require.Zero(t, p.ipHeader.FlowLabel)
+				} else {
+					require.NotZero(t, p.ipHeader.FlowLabel)
+					require.LessOrEqual(t, p.ipHeader.FlowLabel, uint32(0xfffff))
+				}
+			case <-time.After(time.Second):
+				t.Fatal("timeout waiting for packet")
+			}
+		})
+	}
+}
+
+func TestCompleteIPHeaderInfo(t *testing.T) {
+	c := &oobConn{reportsIPv4Options: true, reportsFlowLabel: true, reportsIPv6ExtensionHeaders: true}
+	ipv4Addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1).To16(), Port: 1234}
+	ipv6Addr := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 1234}
+
+	var h IPHeaderInfo
+	c.completeIPHeaderInfo(&h, ipv4Addr, false)
+	require.Equal(t, IPHeaderInfo{HasOptions: true}, h)
+
+	h = IPHeaderInfo{}
+	c.completeIPHeaderInfo(&h, ipv6Addr, false)
+	require.Equal(t, IPHeaderInfo{HasFlowLabel: true, HasExtensionHeaders: true}, h)
+
+	// A control message was cut: what did not arrive is not known to be absent.
+	h = IPHeaderInfo{HasTTL: true, TTL: 64, FlowLabel: 0x12345}
+	require.True(t, h.appendExtensionHeader(unix.IPPROTO_DSTOPTS, []byte{17, 0, 1, 4, 0, 0, 0, 0}))
+	c.completeIPHeaderInfo(&h, ipv6Addr, true)
+	require.Equal(t, IPHeaderInfo{HasTTL: true, TTL: 64}, h)
+
+	// A socket that does not report them.
+	h = IPHeaderInfo{}
+	(&oobConn{}).completeIPHeaderInfo(&h, ipv6Addr, false)
+	require.Equal(t, IPHeaderInfo{}, h)
+}
+
+func TestAppendExtensionHeader(t *testing.T) {
+	var h IPHeaderInfo
+	require.False(t, h.appendExtensionHeader(unix.IPPROTO_DSTOPTS, []byte{17, 0, 1}))
+	require.False(t, h.appendExtensionHeader(unix.IPPROTO_DSTOPTS, []byte{17, 1, 1, 4, 0, 0, 0, 0}))
+	require.Empty(t, h.ExtensionHeaders)
+
+	body := []byte{17, 1, 1, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	require.True(t, h.appendExtensionHeader(unix.IPPROTO_ROUTING, body))
+	body[0] = 0 // The header is a copy: the buffer of the control messages is reused.
+	require.Equal(t, []IPv6ExtensionHeader{{Type: unix.IPPROTO_ROUTING, Data: []byte{17, 1, 1, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}}, h.ExtensionHeaders)
+
+	for len(h.ExtensionHeaders) < maxIPv6ExtensionHeaders {
+		require.True(t, h.appendExtensionHeader(unix.IPPROTO_DSTOPTS, []byte{17, 0, 1, 4, 0, 0, 0, 0}))
+	}
+	require.False(t, h.appendExtensionHeader(unix.IPPROTO_DSTOPTS, []byte{17, 0, 1, 4, 0, 0, 0, 0}))
 }

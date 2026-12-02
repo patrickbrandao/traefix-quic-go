@@ -24,8 +24,12 @@ import (
 )
 
 const (
-	ecnMask       = 0x3
-	oobBufferSize = 128
+	ecnMask = 0x3
+	// The control messages of a packet with IPv4 options or IPv6 extension headers don't fit in the 128 bytes
+	// that the packet info, the TOS and the TTL need (Traefix).
+	oobBufferSize = 512
+	// maxIPv6ExtensionHeaders bounds the extension headers kept for a packet (Traefix).
+	maxIPv6ExtensionHeaders = 8
 )
 
 // Contrary to what the naming suggests, the ipv{4,6}.Message is not dependent on the IP version.
@@ -52,6 +56,9 @@ type oobConn struct {
 	buffers  [batchSize]*packetBuffer
 
 	cap connCapabilities
+
+	// What the socket reports of the IP header of every packet, even when the packet has none of it (Traefix).
+	reportsIPv4Options, reportsFlowLabel, reportsIPv6ExtensionHeaders bool
 }
 
 var _ rawConn = &oobConn{}
@@ -69,6 +76,7 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 	// Try enabling receiving of ECN and packet info for both IP versions.
 	// We expect at least one of those syscalls to succeed.
 	var errECNIPv4, errECNIPv6, errPIIPv4, errPIIPv6 error
+	var reportsIPv4Options, reportsFlowLabel, reportsIPv6ExtensionHeaders bool
 	if err := rawConn.Control(func(fd uintptr) {
 		errECNIPv4 = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVTOS, 1)
 		errECNIPv6 = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVTCLASS, 1)
@@ -76,6 +84,12 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 		// Reading the TTL is best effort: it only feeds ConnectionState.FirstPacket (Traefix).
 		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVTTL, 1)
 		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVHOPLIMIT, 1)
+		// So is reading the IPv4 options, the IPv6 flow label and the IPv6 extension headers (Traefix).
+		reportsIPv4Options, reportsFlowLabel = enableIPHeaderDetails(int(fd))
+		errHopOpts := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVHOPOPTS, 1)
+		errDstOpts := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVDSTOPTS, 1)
+		errRtHdr := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVRTHDR, 1)
+		reportsIPv6ExtensionHeaders = errHopOpts == nil && errDstOpts == nil && errRtHdr == nil
 
 		if needsPacketInfo {
 			errPIIPv4 = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, ipv4PKTINFO, 1)
@@ -135,6 +149,9 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 			GSO: isGSOEnabled(rawConn),
 			ECN: isECNEnabled(),
 		},
+		reportsIPv4Options:          reportsIPv4Options,
+		reportsFlowLabel:            reportsFlowLabel,
+		reportsIPv6ExtensionHeaders: reportsIPv6ExtensionHeaders,
 	}
 	for i := range batchSize {
 		oobConn.messages[i].OOB = make([]byte, oobBufferSize)
@@ -174,6 +191,7 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 		data:       msg.Buffers[0][:msg.N],
 		buffer:     buffer,
 	}
+	var invalidExtHdr bool
 	for len(data) > 0 {
 		hdr, body, remainder, err := unix.ParseOneSocketControlMessage(data)
 		if err != nil {
@@ -189,6 +207,8 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 				p.ipHeader.TOS, p.ipHeader.HasTOS = body[0], true
 			case msgTypeIPTTL:
 				p.ipHeader.TTL, p.ipHeader.HasTTL = parseTTLMsg(body)
+			case msgTypeIPOptions:
+				p.ipHeader.Options = append([]byte(nil), body...)
 			case ipv4PKTINFO:
 				ip, ifIndex, ok := parseIPv4PktInfo(body)
 				if ok {
@@ -213,6 +233,17 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 				p.ipHeader.TOS, p.ipHeader.HasTOS = tclass, true
 			case unix.IPV6_HOPLIMIT:
 				p.ipHeader.TTL, p.ipHeader.HasTTL = parseTTLMsg(body)
+			case msgTypeIPv6FlowInfo:
+				// The first 4 bytes of the IPv6 header in network order, without the version.
+				if len(body) == 4 {
+					p.ipHeader.FlowLabel = binary.BigEndian.Uint32(body) & 0xfffff
+				}
+			case unix.IPV6_HOPOPTS:
+				invalidExtHdr = !p.ipHeader.appendExtensionHeader(unix.IPPROTO_HOPOPTS, body) || invalidExtHdr
+			case unix.IPV6_DSTOPTS:
+				invalidExtHdr = !p.ipHeader.appendExtensionHeader(unix.IPPROTO_DSTOPTS, body) || invalidExtHdr
+			case unix.IPV6_RTHDR:
+				invalidExtHdr = !p.ipHeader.appendExtensionHeader(unix.IPPROTO_ROUTING, body) || invalidExtHdr
 			case unix.IPV6_PKTINFO:
 				// struct in6_pktinfo {
 				// 	struct in6_addr ipi6_addr;    /* src/dst IPv6 address */
@@ -231,7 +262,37 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 		}
 		data = remainder
 	}
+	c.completeIPHeaderInfo(&p.ipHeader, msg.Addr, msg.Flags&unix.MSG_CTRUNC != 0 || invalidExtHdr)
 	return p, nil
+}
+
+// completeIPHeaderInfo says which of the optional parts of the IP header are known (Traefix).
+// The kernel only sends a control message for the parts that the packet has, so their absence is only
+// known when the socket reports them and no control message was cut.
+func (c *oobConn) completeIPHeaderInfo(h *IPHeaderInfo, addr net.Addr, incomplete bool) {
+	udpAddr, ok := addr.(*net.UDPAddr)
+	if !ok || incomplete {
+		h.Options, h.FlowLabel, h.ExtensionHeaders = nil, 0, nil
+		return
+	}
+	if udpAddr.IP.To4() != nil {
+		h.HasOptions = c.reportsIPv4Options
+		h.FlowLabel, h.ExtensionHeaders = 0, nil
+		return
+	}
+	h.Options = nil
+	h.HasFlowLabel = c.reportsFlowLabel
+	h.HasExtensionHeaders = c.reportsIPv6ExtensionHeaders
+}
+
+// appendExtensionHeader adds an IPv6 extension header as the kernel reports it: the whole header, starting
+// with the next header and the length bytes (Traefix).
+func (h *IPHeaderInfo) appendExtensionHeader(typ uint8, body []byte) bool {
+	if len(body) < 8 || len(body) != (int(body[1])+1)*8 || len(h.ExtensionHeaders) >= maxIPv6ExtensionHeaders {
+		return false
+	}
+	h.ExtensionHeaders = append(h.ExtensionHeaders, IPv6ExtensionHeader{Type: typ, Data: append([]byte(nil), body...)})
+	return true
 }
 
 // parseTTLMsg parses the body of an IP_TTL or IPV6_HOPLIMIT control message: an int on Linux and for

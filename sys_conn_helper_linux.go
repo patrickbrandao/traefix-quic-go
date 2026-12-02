@@ -18,7 +18,18 @@ const (
 	msgTypeIPTOS = unix.IP_TOS
 	ipv4PKTINFO  = unix.IP_PKTINFO
 	msgTypeIPTTL = unix.IP_TTL
+	// The IPv4 options come in a control message named after the socket option (Traefix).
+	msgTypeIPOptions = unix.IP_RECVOPTS
+	// IPV6_FLOWINFO, from linux/in6.h: both the socket option and the type of the control message (Traefix).
+	msgTypeIPv6FlowInfo = 0xb
 )
+
+// enableIPHeaderDetails asks for the IPv4 options and for the IPv6 flow label of the received packets (Traefix).
+func enableIPHeaderDetails(fd int) (ipv4Options, flowLabel bool) {
+	ipv4Options = unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_RECVOPTS, 1) == nil
+	flowLabel = unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, msgTypeIPv6FlowInfo, 1) == nil
+	return ipv4Options, flowLabel
+}
 
 const ecnIPv4DataLen = 1
 
